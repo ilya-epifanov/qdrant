@@ -1,3 +1,6 @@
+// Modified for grayce/entity-linking: the scalar quantile sample takes a constant permutation
+// key. See provenance/README.md.
+
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use permutation_iterator::Permutor;
@@ -7,6 +10,11 @@ use crate::quantization::EncodingError;
 use crate::quantization::p_square::P2Quantile;
 
 pub const SAMPLE_SIZE: usize = 5_000;
+/// Key of the permutation that picks the vectors [`find_quantile_interval`] samples. A constant,
+/// not a random key: the sample, and so the quantile bounds and every code computed with them,
+/// must depend on the vectors alone, so that two encodings of the same vectors (two builds of
+/// one corpus in the consuming project) get the same codes and the same preselections.
+pub const QUANTILE_SAMPLE_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 /// P-square marker count. Original Jain & Chlamtac (1985) algorithm uses
 /// 5; we run with the extended variant at 7 because Bits4 anchors on
 /// `p = Φ(2.733) ≈ 0.997` and 5 markers don't track that tail accurately
@@ -282,7 +290,8 @@ where
     Ok(intervals)
 }
 
-// Take random vectors from the input iterator using `Permutor`.
+// Take random vectors from the input iterator using `Permutor`, keyed by
+// [`QUANTILE_SAMPLE_SEED`] so that the same vectors always give the same sample.
 fn take_random_vectors<'a>(
     vector_data: impl Iterator<Item = impl AsRef<[f32]> + 'a>,
     count: usize,
@@ -290,7 +299,7 @@ fn take_random_vectors<'a>(
     stopped: &AtomicBool,
 ) -> Result<Vec<impl AsRef<[f32]> + 'a>, EncodingError> {
     let slice_size = std::cmp::min(count, sample_size);
-    let permutor = Permutor::new(count as u64);
+    let permutor = Permutor::new_with_u64_key(count as u64, QUANTILE_SAMPLE_SEED);
     let mut selected_vectors: Vec<usize> = permutor.map(|i| i as usize).take(slice_size).collect();
     selected_vectors.sort_unstable();
 
@@ -373,6 +382,34 @@ mod tests {
             assert!(
                 (max - max_result).abs() < acc,
                 "Max value is out of expected range: got {max}, expected ~{max_result}"
+            );
+        }
+    }
+
+    /// Two estimates over the same vectors sample the same vectors, so they give the same
+    /// bounds, and the codes computed with those bounds are the same too. With a random
+    /// permutation key two samples of 5,000 of 20,000 vectors almost never share their 0.99
+    /// quantile.
+    #[test]
+    fn test_quantile_interval_depends_on_the_vectors_alone() {
+        const COUNT: usize = 20_000;
+        const DIM: usize = 8;
+
+        let mut rng = StdRng::seed_from_u64(7);
+        let data: Vec<Vec<f32>> = (0..COUNT)
+            .map(|_| (0..DIM).map(|_| rng.random::<f32>() - 0.5).collect())
+            .collect();
+        let estimate = || {
+            find_quantile_interval(data.iter(), DIM, COUNT, 0.99, &AtomicBool::new(false))
+                .unwrap()
+                .unwrap()
+        };
+        let (min, max) = estimate();
+        for _ in 0..4 {
+            let (again_min, again_max) = estimate();
+            assert_eq!(
+                (min.to_bits(), max.to_bits()),
+                (again_min.to_bits(), again_max.to_bits())
             );
         }
     }
